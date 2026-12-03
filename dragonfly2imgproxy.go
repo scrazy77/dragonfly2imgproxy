@@ -184,7 +184,9 @@ func generateImgproxyURL(urlPrefix string, jobs [][]string) (string, error) {
 			case ">":
 				thumbBuilder.WriteString("fit:" + width + ":" + height + ":0")
 			case "#":
-				thumbBuilder.WriteString("fill:" + width + ":" + height + ":g:ce")
+				// fill-down keeps Dragonfly's exact aspect ratio without upscaling small sources
+				// (plain fill returned e.g. 600x500 for 600x600#); gravity defaults to centre.
+				thumbBuilder.WriteString("fill-down:" + width + ":" + height)
 			default:
 				thumbBuilder.WriteString("fit:" + width + ":" + height)
 			}

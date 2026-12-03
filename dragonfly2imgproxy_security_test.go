@@ -151,7 +151,7 @@ func TestSignedUnsupportedThumbReturns400(t *testing.T) {
 
 func TestURLShapes(t *testing.T) {
 	jobs := [][]string{{"f", "public/anim.GIF"}, {"p", "thumb", "150x150#"}}
-	want := "/insecure/rs:fill:150:150:g:ce/f:gif/plain/" + testURLPrefix + "public/anim.GIF"
+	want := "/insecure/rs:fill-down:150:150/f:gif/plain/" + testURLPrefix + "public/anim.GIF"
 	cases := map[string]string{
 		"plain":               signedURL(t, "", jobs, ".gif"),
 		"host-prefixed path":  signedURL(t, "//cdn.example.com", jobs, ".gif"),
