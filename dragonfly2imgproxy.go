@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,19 +15,20 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
 // 正規表示式應該在全域或初始化時編譯一次，避免在每次請求中重複編譯。
 var (
-	// 用於解析 Dragonfly URL 中的 Base64 字串
-	// e.g., /media/BASE64STRING.jpg
-	urlRegex = regexp.MustCompile(`\/media\/(.+?)(\.gif|.png|.jpeg|.jpg|.webp|.avif|.svg)*$`)
-	// 用於解析 Dragonfly 的 'thumb' 參數
-	// e.g., 400x300#
+	// 用於解析 Dragonfly URL 中的 Base64 字串，e.g. /media/BASE64STRING.jpg
+	// 不錨定開頭：CDN 偶爾會帶 //cdn.example.com/media/... 這種 host 前綴的路徑。
+	urlRegex = regexp.MustCompile(`/media/([A-Za-z0-9_-]+)(?:\.[A-Za-z0-9]+)*$`)
+	// 用於解析 Dragonfly 的 'thumb' 參數，e.g. 400x300#
 	thumbRegex = regexp.MustCompile(`^(\d+)x(|\d+)(|>|#)$`)
 )
+
+// shaLength is the number of hex characters of the HMAC that Dragonfly puts in ?sha=.
+const shaLength = 16
 
 // Config configures the middleware.
 type Config struct {
@@ -59,64 +61,77 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		config: config,
 		next:   next,
 	}, nil
-
 }
 
 // ServeHTTP serves an HTTP request.
+// Client errors are answered with 4xx and are not logged: Traefik's access log already records
+// them, and Traefik turns plugin stderr into ERROR-level lines. Never log the secret, the signed
+// message or the computed HMAC — that would let anyone with log access forge URLs.
 func (d *Dragonfly2imgproxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-
-	// Get base64 from url path
 	match := urlRegex.FindStringSubmatch(req.URL.Path)
-	if len(match) < 3 {
-		log.Println("Failed to extract base64 string from URL. match=" + strconv.Itoa((len(match))))
-		http.Error(rw, "Failed to extract base64 string from URL.", http.StatusInternalServerError)
+	if len(match) < 2 {
+		http.Error(rw, "Not a Dragonfly URL", http.StatusBadRequest)
 		return
 	}
-	base64String := match[1]
 
-	// Get sha from query string
 	sha := req.URL.Query().Get("sha")
 	if len(sha) == 0 {
-		log.Println("Failed to get sha from query string.")
-		http.Error(rw, "Failed to get sha from query string.", http.StatusInternalServerError)
+		http.Error(rw, "Missing sha", http.StatusBadRequest)
 		return
 	}
 
-	// Base64 decode jobs
-	jobBytes, err := base64.RawURLEncoding.DecodeString(base64String)
+	jobBytes, err := base64.RawURLEncoding.DecodeString(match[1])
 	if err != nil {
-		log.Println("Base64 decode error:", err)
-		http.Error(rw, err.Error(), http.StatusInternalServerError)
+		http.Error(rw, "Invalid job encoding", http.StatusBadRequest)
 		return
 	}
-	// to job string
-	job_string := string(jobBytes)
-	// parse jobs
+
 	var jobs [][]string
-	err = json.Unmarshal([]byte(job_string), &jobs)
-	if err != nil {
-		log.Println("Parse JSON failed:", err)
-		http.Error(rw, err.Error(), http.StatusInternalServerError)
+	if err := json.Unmarshal(jobBytes, &jobs); err != nil || !validJobs(jobs) {
+		http.Error(rw, "Invalid job", http.StatusBadRequest)
 		return
 	}
 
-	if calculateSHA(d.config.DragonflySecret, jobs) != sha {
-		log.Println("SHA validate failed")
-		http.Error(rw, "SHA validate failed", http.StatusInternalServerError)
+	if !hmac.Equal([]byte(calculateSHA(d.config.DragonflySecret, jobs)), []byte(sha)) {
+		http.Error(rw, "Invalid signature", http.StatusForbidden)
 		return
 	}
-	var imgproxy_url = generate_imgproxy_url(d.config.URLPrefix, jobs)
-	log.Println("generate imgproxy url=" + imgproxy_url)
-	// auto_convert=false replace Accept header with only traditional image format
+
+	imgproxyURL, err := generateImgproxyURL(d.config.URLPrefix, jobs)
+	if err != nil {
+		// Signed but unsupported by this plugin: worth one line so the gap gets noticed.
+		log.Printf("[dragonfly2imgproxy] %v", err)
+		http.Error(rw, "Unsupported job", http.StatusBadRequest)
+		return
+	}
+
+	// convert=false: drop Accept so imgproxy keeps the original (traditional) format.
 	if req.URL.Query().Get("convert") == "false" {
-		log.Println("convert=false turn off Accept Header")
 		req.Header.Del("Accept")
 	}
-	req.URL.Path = imgproxy_url
+	req.URL.Path = imgproxyURL
 	req.URL.RawQuery = "" // clean query string
-	req.RequestURI = imgproxy_url
+	req.RequestURI = imgproxyURL
 
 	d.next.ServeHTTP(rw, req)
+}
+
+// validJobs checks the shape of every job before anything indexes into it, so malformed
+// (and unsigned) input can never panic. It accepts only what Dragonfly's fetch(uid).thumb(geometry)
+// produces: the signature covers the plain concatenation of the job parts, so any other shape
+// (e.g. ["p","thumb100x100#"], a uid split over two fetches, unknown steps) could reuse a valid sha.
+// shortcut: the format still can't tell uid "X"+thumb "G" from uid "XpthumbG"; harmless while no stored
+// uid can end in "pthumb<geometry>"; a real fix needs a new signature format on the signing side.
+func validJobs(jobs [][]string) bool {
+	if len(jobs) == 0 || len(jobs[0]) != 2 || jobs[0][0] != "f" || jobs[0][1] == "" {
+		return false
+	}
+	for _, job := range jobs[1:] {
+		if len(job) != 3 || job[0] != "p" || job[1] != "thumb" {
+			return false
+		}
+	}
+	return true
 }
 
 func customEscape(s string) string {
@@ -126,86 +141,66 @@ func customEscape(s string) string {
 	return encoded
 }
 
-// Generate imgproxy url
-func generate_imgproxy_url(url_prefix string, jobs [][]string) string {
+// generateImgproxyURL builds the imgproxy path for already validated jobs.
+func generateImgproxyURL(urlPrefix string, jobs [][]string) (string, error) {
 	var urlBuilder strings.Builder
 	var thumbBuilder strings.Builder
-	
-	urlBuilder.WriteString(url_prefix)
-	
-	var is_gif = false
-	var is_svg = false
-	
+
+	urlBuilder.WriteString(urlPrefix)
+
+	isGif := false
+	isSvg := false
+
 	for _, job := range jobs {
 		switch job[0] {
-		case "f": //fetch image
+		case "f": // fetch image
 			filePath := job[1]
 			dir, fileName := filepath.Split(filePath)
-			encodedFileName := customEscape(fileName)
-			encodedFilePath := filepath.Join(dir, encodedFileName)
-			urlBuilder.WriteString(encodedFilePath)
-			
-			if strings.HasSuffix(filePath, ".gif") {
-				is_gif = true
+			urlBuilder.WriteString(filepath.Join(dir, customEscape(fileName)))
+
+			lower := strings.ToLower(filePath)
+			if strings.HasSuffix(lower, ".gif") {
+				isGif = true
 			}
-			if strings.HasSuffix(filePath, ".svg") {
-				is_svg = true
+			if strings.HasSuffix(lower, ".svg") {
+				isSvg = true
 			}
-		case "p": // process image
-			if job[1] == "thumb" { // thumb only
-				match := thumbRegex.FindStringSubmatch(job[2])
-				if match == nil {
-					// 記錄錯誤，但繼續處理，避免單一錯誤的 thumb 參數導致整個請求失敗
-					log.Printf("[dragonfly2imgproxy] Failed to parse thumb geometry: %s", job[2])
-					return "Failed to extract job"
-				}
-				width := match[1]
-				height := match[2]
-				operation := match[3] // only support > #
-				
-				thumbBuilder.WriteString("/rs:")
-				switch operation {
-				case ">":
-					thumbBuilder.WriteString("fit:")
-					thumbBuilder.WriteString(width)
-					thumbBuilder.WriteString(":")
-					thumbBuilder.WriteString(height)
-					thumbBuilder.WriteString(":0")
-				case "#":
-					thumbBuilder.WriteString("fill:")
-					thumbBuilder.WriteString(width)
-					thumbBuilder.WriteString(":")
-					thumbBuilder.WriteString(height)
-					thumbBuilder.WriteString(":g:ce")
-				default:
-					thumbBuilder.WriteString("fit:")
-					thumbBuilder.WriteString(width)
-					thumbBuilder.WriteString(":")
-					thumbBuilder.WriteString(height)
-				}
-				if is_gif { // force gif format
-					thumbBuilder.WriteString("/f:gif")
-				}
+		case "p": // thumb (validJobs rejects every other processor)
+			match := thumbRegex.FindStringSubmatch(job[2])
+			if match == nil {
+				return "", fmt.Errorf("unsupported thumb geometry %q", job[2])
+			}
+			width, height, operation := match[1], match[2], match[3]
+
+			thumbBuilder.WriteString("/rs:")
+			switch operation {
+			case ">":
+				thumbBuilder.WriteString("fit:" + width + ":" + height + ":0")
+			case "#":
+				thumbBuilder.WriteString("fill:" + width + ":" + height + ":g:ce")
+			default:
+				thumbBuilder.WriteString("fit:" + width + ":" + height)
+			}
+			if isGif { // force gif format
+				thumbBuilder.WriteString("/f:gif")
 			}
 		}
 	}
-	
-	// Build final URL
+
 	var finalBuilder strings.Builder
 	finalBuilder.WriteString("/insecure")
 	finalBuilder.WriteString(thumbBuilder.String())
-	
-	if is_svg {
+	if isSvg {
 		finalBuilder.WriteString("/f:svg")
 	}
-	
 	finalBuilder.WriteString("/plain/")
 	finalBuilder.WriteString(urlBuilder.String())
-	
-	return finalBuilder.String()
+
+	return finalBuilder.String(), nil
 }
 
-// calculateSHA
+// calculateSHA returns the first 16 hex chars of HMAC-SHA256 over the Dragonfly job message,
+// matching Dragonfly's ?sha= parameter. Callers must not log the result.
 func calculateSHA(secret string, jobs [][]string) string {
 	var builder strings.Builder
 	for _, job := range jobs {
@@ -216,16 +211,12 @@ func calculateSHA(secret string, jobs [][]string) string {
 		case "p": // process + thumb + size
 			builder.WriteString("p")
 			builder.WriteString(job[1])
-			builder.WriteString(job[2])
+			if len(job) > 2 {
+				builder.WriteString(job[2])
+			}
 		}
 	}
-	message := builder.String()
-	// calculate
 	h := hmac.New(sha256.New, []byte(secret))
-	h.Write([]byte(message))
-	digest := h.Sum(nil)
-	shaHex := fmt.Sprintf("%x", digest)
-	log.Println("message:", message)
-	log.Println("calculated sha:", shaHex[:16])
-	return shaHex[:16]
+	h.Write([]byte(builder.String()))
+	return hex.EncodeToString(h.Sum(nil))[:shaLength]
 }

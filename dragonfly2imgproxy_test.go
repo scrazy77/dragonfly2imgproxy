@@ -153,7 +153,10 @@ func TestGenerateImgproxyURL(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			url := generate_imgproxy_url(tc.urlPrefix, tc.jobs)
+			url, err := generateImgproxyURL(tc.urlPrefix, tc.jobs)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if url != tc.expectedURL {
 				t.Errorf("expected URL '%s', but got '%s'", tc.expectedURL, url)
 			}
@@ -239,10 +242,10 @@ func TestServeHTTP(t *testing.T) {
 			},
 		},
 		{
-			name:               "invalid sha should return 500 error",
+			name:               "invalid sha should return 403",
 			reqURL:             fmt.Sprintf("/media/%s.jpg?sha=invalidsha", jobsB64),
-			expectedStatusCode: http.StatusInternalServerError,
-			expectedBody:       "SHA validate failed\n",
+			expectedStatusCode: http.StatusForbidden,
+			expectedBody:       "Invalid signature\n",
 			verifyNext: func(t *testing.T, header http.Header) {
 				if header.Get("X-Next-Handler-Called") == "true" {
 					t.Error("next handler should not have been called on error")
@@ -250,10 +253,10 @@ func TestServeHTTP(t *testing.T) {
 			},
 		},
 		{
-			name:               "missing sha should return 500 error",
+			name:               "missing sha should return 400",
 			reqURL:             fmt.Sprintf("/media/%s.jpg", jobsB64),
-			expectedStatusCode: http.StatusInternalServerError,
-			expectedBody:       "Failed to get sha from query string.\n",
+			expectedStatusCode: http.StatusBadRequest,
+			expectedBody:       "Missing sha\n",
 			verifyNext: func(t *testing.T, header http.Header) {
 				if header.Get("X-Next-Handler-Called") == "true" {
 					t.Error("next handler should not have been called on error")
@@ -261,10 +264,10 @@ func TestServeHTTP(t *testing.T) {
 			},
 		},
 		{
-			name:               "invalid base64 should return 500 error",
-			reqURL:             fmt.Sprintf("/media/!not-valid-base64/image.jpg?sha=%s", validSHA),
-			expectedStatusCode: http.StatusInternalServerError,
-			expectedBody:       "illegal base64 data at input byte 0\n",
+			name:               "invalid base64 should return 400 without echoing decoder errors",
+			reqURL:             fmt.Sprintf("/media/A.jpg?sha=%s", validSHA),
+			expectedStatusCode: http.StatusBadRequest,
+			expectedBody:       "Invalid job encoding\n",
 			verifyNext: func(t *testing.T, header http.Header) {
 				if header.Get("X-Next-Handler-Called") == "true" {
 					t.Error("next handler should not have been called on error")
@@ -272,10 +275,10 @@ func TestServeHTTP(t *testing.T) {
 			},
 		},
 		{
-			name:               "url not matching regex should return 500 error",
+			name:               "url not matching regex should return 400",
 			reqURL:             "/foo/bar",
-			expectedStatusCode: http.StatusInternalServerError,
-			expectedBody:       "Failed to extract base64 string from URL.\n",
+			expectedStatusCode: http.StatusBadRequest,
+			expectedBody:       "Not a Dragonfly URL\n",
 			verifyNext: func(t *testing.T, header http.Header) {
 				if header.Get("X-Next-Handler-Called") == "true" {
 					t.Error("next handler should not have been called on error")
