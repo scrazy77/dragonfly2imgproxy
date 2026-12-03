@@ -47,7 +47,8 @@ func signedURL(t *testing.T, prefix string, jobs [][]string, ext string) string 
 // i.e. unsigned input must never be able to panic the middleware.
 func TestMalformedJobsReturn400WithoutPanic(t *testing.T) {
 	for _, raw := range []string{`[]`, `[[]]`, `[["f"]]`, `[["f",""]]`, `[["p"]]`, `[["p","thumb"]]`, `[["f","a.jpg"],[]]`, `{"f":1}`,
-		`[["p","thumb","100x100"]]`, `[["f","a.jpg"],["p","convert","-x"]]`} {
+		`[["p","thumb","100x100"]]`, `[["f","a.jpg"],["p","convert","-x"]]`,
+		`[["f","a.jpg"],["zz","x"]]`, `[["p","thumb","100x100"],["f","a.jpg"]]`} {
 		t.Run(raw, func(t *testing.T) {
 			called := ""
 			h := newTestMiddleware(t, &called)

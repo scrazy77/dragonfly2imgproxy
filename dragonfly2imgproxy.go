@@ -119,26 +119,19 @@ func (d *Dragonfly2imgproxy) ServeHTTP(rw http.ResponseWriter, req *http.Request
 // validJobs checks the shape of every job before anything indexes into it, so malformed
 // (and unsigned) input can never panic. It accepts only what Dragonfly's fetch(uid).thumb(geometry)
 // produces: the signature covers the plain concatenation of the job parts, so any other shape
-// (e.g. ["p","thumb100x100#"] or a uid split over two fetches) could reuse a valid sha.
+// (e.g. ["p","thumb100x100#"], a uid split over two fetches, unknown steps) could reuse a valid sha.
+// shortcut: the format still can't tell uid "X"+thumb "G" from uid "XpthumbG"; harmless while no stored
+// uid can end in "pthumb<geometry>"; a real fix needs a new signature format on the signing side.
 func validJobs(jobs [][]string) bool {
-	fetches := 0
-	for _, job := range jobs {
-		if len(job) == 0 {
+	if len(jobs) == 0 || len(jobs[0]) != 2 || jobs[0][0] != "f" || jobs[0][1] == "" {
+		return false
+	}
+	for _, job := range jobs[1:] {
+		if len(job) != 3 || job[0] != "p" || job[1] != "thumb" {
 			return false
 		}
-		switch job[0] {
-		case "f":
-			fetches++
-			if len(job) != 2 || job[1] == "" {
-				return false
-			}
-		case "p":
-			if len(job) != 3 || job[1] != "thumb" {
-				return false
-			}
-		}
 	}
-	return fetches == 1
+	return true
 }
 
 func customEscape(s string) string {
