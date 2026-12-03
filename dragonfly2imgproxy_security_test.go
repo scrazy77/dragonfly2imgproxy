@@ -46,7 +46,8 @@ func signedURL(t *testing.T, prefix string, jobs [][]string, ext string) string 
 // Malformed jobs must be rejected before the HMAC is computed (which indexes into the job),
 // i.e. unsigned input must never be able to panic the middleware.
 func TestMalformedJobsReturn400WithoutPanic(t *testing.T) {
-	for _, raw := range []string{`[]`, `[[]]`, `[["f"]]`, `[["f",""]]`, `[["p"]]`, `[["p","thumb"]]`, `[["f","a.jpg"],[]]`, `{"f":1}`} {
+	for _, raw := range []string{`[]`, `[[]]`, `[["f"]]`, `[["f",""]]`, `[["p"]]`, `[["p","thumb"]]`, `[["f","a.jpg"],[]]`, `{"f":1}`,
+		`[["p","thumb","100x100"]]`, `[["f","a.jpg"],["p","convert","-x"]]`} {
 		t.Run(raw, func(t *testing.T) {
 			called := ""
 			h := newTestMiddleware(t, &called)
@@ -86,6 +87,32 @@ func TestNoSignatureOrSecretInLogs(t *testing.T) {
 		if strings.Contains(out, s) {
 			t.Errorf("log leaked %q:\n%s", s, out)
 		}
+	}
+	if !strings.Contains(out, `"100x100^"`) {
+		t.Errorf("unsupported geometry should be logged so the gap is actionable:\n%s", out)
+	}
+}
+
+// Dragonfly signs the plain concatenation of the job parts, so a reshaped job can carry the sha of
+// a real thumbnail URL. Those shapes must be rejected, not served.
+func TestSignatureReuseWithReshapedJobs(t *testing.T) {
+	signed := [][]string{{"f", "uploads/1/foo.jpg"}, {"p", "thumb", "100x100#"}}
+	for name, forged := range map[string][][]string{
+		"thumb args merged":          {{"f", "uploads/1/foo.jpg"}, {"p", "thumb100x100#"}},
+		"uid split over two fetches": {{"f", "uploads/1/"}, {"f", "oo.jpg"}, {"p", "thumb", "100x100#"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if calculateSHA(testSecret, forged) != calculateSHA(testSecret, signed) {
+				t.Fatal("setup: forged job must share the signed job's sha")
+			}
+			called := ""
+			h := newTestMiddleware(t, &called)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, signedURL(t, "", forged, ".jpg"), nil))
+			if rec.Code != http.StatusBadRequest || called != "" {
+				t.Errorf("want 400 and next not called, got %d called=%q", rec.Code, called)
+			}
+		})
 	}
 }
 

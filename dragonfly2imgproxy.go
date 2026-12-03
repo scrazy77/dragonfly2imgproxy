@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -28,8 +29,6 @@ var (
 
 // shaLength is the number of hex characters of the HMAC that Dragonfly puts in ?sha=.
 const shaLength = 16
-
-var errUnsupportedThumb = errors.New("unsupported thumb geometry")
 
 // Config configures the middleware.
 type Config struct {
@@ -118,27 +117,28 @@ func (d *Dragonfly2imgproxy) ServeHTTP(rw http.ResponseWriter, req *http.Request
 }
 
 // validJobs checks the shape of every job before anything indexes into it, so malformed
-// (and unsigned) input can never panic.
+// (and unsigned) input can never panic. It accepts only what Dragonfly's fetch(uid).thumb(geometry)
+// produces: the signature covers the plain concatenation of the job parts, so any other shape
+// (e.g. ["p","thumb100x100#"] or a uid split over two fetches) could reuse a valid sha.
 func validJobs(jobs [][]string) bool {
-	if len(jobs) == 0 {
-		return false
-	}
+	fetches := 0
 	for _, job := range jobs {
 		if len(job) == 0 {
 			return false
 		}
 		switch job[0] {
 		case "f":
-			if len(job) < 2 || job[1] == "" {
+			fetches++
+			if len(job) != 2 || job[1] == "" {
 				return false
 			}
 		case "p":
-			if len(job) < 2 || (job[1] == "thumb" && len(job) < 3) {
+			if len(job) != 3 || job[1] != "thumb" {
 				return false
 			}
 		}
 	}
-	return true
+	return fetches == 1
 }
 
 func customEscape(s string) string {
@@ -172,13 +172,10 @@ func generateImgproxyURL(urlPrefix string, jobs [][]string) (string, error) {
 			if strings.HasSuffix(lower, ".svg") {
 				isSvg = true
 			}
-		case "p": // process image
-			if job[1] != "thumb" { // thumb only
-				continue
-			}
+		case "p": // thumb (validJobs rejects every other processor)
 			match := thumbRegex.FindStringSubmatch(job[2])
 			if match == nil {
-				return "", errUnsupportedThumb
+				return "", fmt.Errorf("unsupported thumb geometry %q", job[2])
 			}
 			width, height, operation := match[1], match[2], match[3]
 
