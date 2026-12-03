@@ -117,7 +117,7 @@ func TestGenerateImgproxyURL(t *testing.T) {
 			name:        "fetch with thumb fill",
 			urlPrefix:   testURLPrefix,
 			jobs:        [][]string{{"f", "public/image.png"}, {"p", "thumb", "100x100#"}},
-			expectedURL: "/insecure/rs:fill:100:100:g:ce/plain/https://images.example.com/public/image.png",
+			expectedURL: "/insecure/rs:fill-down:100:100/plain/https://images.example.com/public/image.png",
 		},
 		{
 			name:        "fetch with thumb fit",
@@ -135,7 +135,7 @@ func TestGenerateImgproxyURL(t *testing.T) {
 			name:        "gif with thumb should force gif format",
 			urlPrefix:   testURLPrefix,
 			jobs:        [][]string{{"f", "public/animated.gif"}, {"p", "thumb", "150x150#"}},
-			expectedURL: "/insecure/rs:fill:150:150:g:ce/f:gif/plain/https://images.example.com/public/animated.gif",
+			expectedURL: "/insecure/rs:fill-down:150:150/f:gif/plain/https://images.example.com/public/animated.gif",
 		},
 		{
 			name:        "svg should force svg format",
@@ -216,7 +216,7 @@ func TestServeHTTP(t *testing.T) {
 				if header.Get("X-Next-Handler-Called") != "true" {
 					t.Error("next handler was not called")
 				}
-				expectedPath := "/insecure/rs:fill:400:300:g:ce/plain/https://images.example.com/public/images/test.jpg"
+				expectedPath := "/insecure/rs:fill-down:400:300/plain/https://images.example.com/public/images/test.jpg"
 				if header.Get("X-Request-URL") != expectedPath {
 					t.Errorf("expected request URL to be '%s', but got '%s'", expectedPath, header.Get("X-Request-URL"))
 				}
